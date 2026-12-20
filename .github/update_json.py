@@ -136,7 +136,7 @@ def update_json_file_release(repo_url, json_file, latest_release):
         print(f"Error writing to JSON file: {e}")
         raise
 
-def update_json_file_nightly(json_file, nightly_release):
+def update_json_file_nightly(repo_url, json_file, nightly_release):
     if isinstance(nightly_release, list) and nightly_release:
         nightly_release = next((item for item in nightly_release if item["tag_name"] == "nightly"), None)
     else:
@@ -166,7 +166,7 @@ def update_json_file_nightly(json_file, nightly_release):
     commit_msg = os.environ.get("commit_msg", "").strip()
 
     description = f"""\
-Nightly build from [{commit_sha}](https://github.com/LiveContainer/LiveContainer/commit/{commit_sha}):\
+Nightly build from [{commit_sha}](https://github.com/{repo_url}/commit/{commit_sha}):\
  {commit_msg}
 
 This is a nightly release [created automatically with GitHub Actions workflow]({nightly_link}).
@@ -226,15 +226,20 @@ def update_json_file_release_ss_lc(repo_url, json_file, latest_release, is_night
         print("Error getting latest release")
         return
 
-    try:
-        apps_json_url = f"https://github.com/{repo_url}/releases/download/1.0/apps_ss_lc.json"
-        response = requests.get(apps_json_url)
-        response.raise_for_status()
-        data = response.json()
-    except json.JSONDecodeError as e:
-        print(f"Error reading JSON file: {e}")
-        data = {"apps": []}
-        raise
+    if repo_url != UPSTREAM_REPO:
+        # fork: never inherit upstream's published source (its URLs point at upstream's builds)
+        with open(json_file, "r") as file:
+            data = json.load(file)
+    else:
+        try:
+            apps_json_url = f"https://github.com/{repo_url}/releases/download/1.0/apps_ss_lc.json"
+            response = requests.get(apps_json_url)
+            response.raise_for_status()
+            data = response.json()
+        except json.JSONDecodeError as e:
+            print(f"Error reading JSON file: {e}")
+            data = {"apps": []}
+            raise
 
     app = data["apps"][0]
 
@@ -251,7 +256,7 @@ def update_json_file_release_ss_lc(repo_url, json_file, latest_release, is_night
     commit_msg = os.environ.get("commit_msg", "").strip()
 
     description = f"""\
-Nightly build from [{commit_sha}](https://github.com/LiveContainer/LiveContainer/commit/{commit_sha}):\
+Nightly build from [{commit_sha}](https://github.com/{repo_url}/commit/{commit_sha}):\
  {commit_msg}
     """
     assets = latest_release.get("assets", [])
@@ -316,6 +321,24 @@ Nightly build from [{commit_sha}](https://github.com/LiveContainer/LiveContainer
         news_entry_exists = any(item["identifier"] == news_identifier for item in data["news"])
         if not news_entry_exists:
             data["news"].append(news_entry)
+    elif repo_url != UPSTREAM_REPO:
+        # fork: only nightlies exist, so every channel and the top level point at the fork's nightly
+        app["versions"] = [version_entry]
+        app.update({
+            "version": version,
+            "versionDate": version_date,
+            "versionDescription": description,
+            "downloadURL": download_url,
+            "size": size
+        })
+        for channel in app['releaseChannels']:
+            channel['releases'] = [version_entry]
+        data["name"] = "LiveContainer + SideStore (fork)"
+        data["identifier"] = f"com.{repo_url.split('/')[0].lower()}.livecontainer.source"
+        data["subtitle"] = f"Nightly builds from {repo_url}"
+        data["description"] = f"Nightly LiveContainer + SideStore builds from https://github.com/{repo_url}"
+        data["website"] = f"https://github.com/{repo_url}"
+        data["news"] = []
     else:
         channels = app['releaseChannels']
         for channel in channels:
@@ -331,15 +354,17 @@ Nightly build from [{commit_sha}](https://github.com/LiveContainer/LiveContainer
         raise
 
 
+UPSTREAM_REPO = "LiveContainer/LiveContainer"
+
 def main():
-    repo_url = "LiveContainer/LiveContainer"
+    repo_url = os.environ.get("GITHUB_REPOSITORY", UPSTREAM_REPO)
     is_nightly = "NIGHTLY_LINK" in os.environ
 
     try:
         fetched_data_latest = fetch_latest_release(repo_url, is_nightly)
         if is_nightly:
             json_file = "./.github/apps_nightly.json"
-            update_json_file_nightly(json_file, fetched_data_latest)
+            update_json_file_nightly(repo_url, json_file, fetched_data_latest)
             update_json_file_release_ss_lc(repo_url, "./.github/apps_ss_lc.json", fetched_data_latest, True)
         else:
             json_file = "./.github/apps.json"
