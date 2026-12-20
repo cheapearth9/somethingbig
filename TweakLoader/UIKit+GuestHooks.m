@@ -5,6 +5,11 @@
 #import <LocalAuthentication/LocalAuthentication.h>
 #import "Localization.h"
 
+#import <objc/message.h>
+#import <objc/runtime.h>
+
+void LCSetupExternalDisplayAccessory(void);
+
 UIInterfaceOrientation LCOrientationLock = UIInterfaceOrientationUnknown;
 NSMutableArray<NSString*>* LCSupportedUrlSchemes = nil;
 BOOL launchURLProcessed = NO;
@@ -19,6 +24,7 @@ static void UIKitGuestHooksInit() {
     swizzle(UIApplication.class, @selector(setDelegate:), @selector(hook_setDelegate:));
     swizzle(UIScene.class, @selector(scene:didReceiveActions:fromTransitionContext:), @selector(hook_scene:didReceiveActions:fromTransitionContext:));
     swizzle(UIScene.class, @selector(openURL:options:completionHandler:), @selector(hook_openURL:options:completionHandler:));
+    LCSetupExternalDisplayAccessory();
     NSInteger LCOrientationLockDirection = [NSUserDefaults.guestAppInfo[@"LCOrientationLock"] integerValue];
     if(LCOrientationLockDirection != 0 && [UIDevice.currentDevice userInterfaceIdiom] == UIUserInterfaceIdiomPhone) {
         switch (LCOrientationLockDirection) {
@@ -777,3 +783,83 @@ static LCControlAppURLHandling LCHandleControlAppURL(NSURL *url, NSString** modi
     }
 }
 @end
+
+
+#pragma mark - iOS 27 external display (AirPlay / cable) scene accessory
+// Apps linked against the iOS 27 SDK (LiveContainer itself is) no longer get a
+// windowExternalDisplayNonInteractive scene automatically: they must register a
+// UISceneAccessory from a presented view controller. The guest app was built for
+// an older SDK and never does that, so we register one on its behalf, reusing the
+// external display scene configuration from the guest's own Info.plist.
+// The accessory API is looked up at runtime so this still builds/runs on older SDKs/iOS.
+
+static const void *LCSceneAccessoryRegistrationKey = &LCSceneAccessoryRegistrationKey;
+static id LCExternalSceneConfiguration = nil;
+
+static id LCMakeGuestExternalSceneConfiguration(void) {
+    NSDictionary *manifest = NSBundle.mainBundle.infoDictionary[@"UIApplicationSceneManifest"];
+    NSDictionary *configs = [manifest[@"UISceneConfigurations"] isKindOfClass:NSDictionary.class] ? manifest[@"UISceneConfigurations"] : nil;
+    NSString *roleKey = nil;
+    NSDictionary *entry = nil;
+    for(NSString *key in @[@"UIWindowSceneSessionRoleExternalDisplayNonInteractive", @"UIWindowSceneSessionRoleExternalDisplay"]) {
+        NSArray *arr = configs[key];
+        if([arr isKindOfClass:NSArray.class] && arr.count > 0 && [arr[0] isKindOfClass:NSDictionary.class]) {
+            roleKey = key;
+            entry = arr[0];
+            break;
+        }
+    }
+    if(!entry) return nil;
+
+    // The role string for both is what UIKit expects for the non interactive external display scene
+    UISceneSessionRole role = UIWindowSceneSessionRoleExternalDisplayNonInteractive;
+    NSString *name = entry[@"UISceneConfigurationName"];
+    UISceneConfiguration *config = name.length ? [[UISceneConfiguration alloc] initWithName:name sessionRole:role] : [[UISceneConfiguration alloc] initWithName:@"LCExternalDisplay" sessionRole:role];
+    NSString *delegateName = entry[@"UISceneDelegateClassName"];
+    Class delegateClass = delegateName.length ? NSClassFromString(delegateName) : nil;
+    if(delegateClass) config.delegateClass = delegateClass;
+    NSLog(@"[LC] external display scene config from guest Info.plist: role=%@ name=%@ delegate=%@", roleKey, name, delegateName);
+    return config;
+}
+
+static id LCMakeExternalAccessory(id config) {
+    Class accessoryClass = NSClassFromString(@"UISceneAccessory");
+    if(!accessoryClass) return nil;
+    // Swift: UISceneAccessory.externalNonInteractive(sceneConfiguration:). Exact ObjC spelling is not
+    // documented, so try the likely import names.
+    for(NSString *name in @[@"externalNonInteractiveWithSceneConfiguration:", @"externalNonInteractiveSceneConfiguration:", @"externalNonInteractive:"]) {
+        SEL sel = NSSelectorFromString(name);
+        if([accessoryClass respondsToSelector:sel]) {
+            return ((id(*)(Class, SEL, id))objc_msgSend)(accessoryClass, sel, config);
+        }
+    }
+    NSLog(@"[LC] UISceneAccessory has no known externalNonInteractive factory selector");
+    return nil;
+}
+
+@implementation UIViewController(LiveContainerExternalDisplay)
+- (void)hook_lcExternal_viewDidAppear:(BOOL)animated {
+    [self hook_lcExternal_viewDidAppear:animated];
+    if(!LCExternalSceneConfiguration) return;
+    if(objc_getAssociatedObject(self, LCSceneAccessoryRegistrationKey)) return;
+    NSString *className = NSStringFromClass(self.class);
+    if([className hasPrefix:@"_"] || [className hasPrefix:@"UIInput"] || [className hasPrefix:@"UISystem"] || [className hasPrefix:@"UIAlert"]) return;
+    SEL registerSel = NSSelectorFromString(@"registerSceneAccessory:");
+    if(![self respondsToSelector:registerSel]) return;
+    id accessory = LCMakeExternalAccessory(LCExternalSceneConfiguration);
+    if(!accessory) return;
+    id registration = ((id(*)(id, SEL, id))objc_msgSend)(self, registerSel, accessory);
+    // the registration must be kept alive or the accessory stops working
+    objc_setAssociatedObject(self, LCSceneAccessoryRegistrationKey, registration ?: (id)NSNull.null, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    NSLog(@"[LC] registered external display scene accessory on %@: %@", className, registration);
+}
+@end
+
+void LCSetupExternalDisplayAccessory(void) {
+    if(@available(iOS 27.0, *)) {
+        id config = LCMakeGuestExternalSceneConfiguration();
+        if(!config) return;
+        LCExternalSceneConfiguration = config;
+        swizzle(UIViewController.class, @selector(viewDidAppear:), @selector(hook_lcExternal_viewDidAppear:));
+    }
+}
