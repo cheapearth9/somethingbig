@@ -1,0 +1,35 @@
+name: Build ExternalDisplay tweak
+
+on:
+  push:
+    paths:
+      - 'ExternalDisplayTweak/**'
+      - '.github/workflows/tweak.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: xcode-27
+    permissions:
+      contents: write
+    steps:
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '27.2'
+      - uses: actions/checkout@v4
+      - name: Build dylib
+        run: |
+          xcrun --sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc -fmodules \
+            -miphoneos-version-min=14.0 -framework UIKit -framework Foundation \
+            -install_name @rpath/LCExternalDisplay.dylib \
+            -o LCExternalDisplay.dylib ExternalDisplayTweak/LCExternalDisplay.m
+          codesign -f -s - LCExternalDisplay.dylib
+          file LCExternalDisplay.dylib
+      - name: Upload to release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: external-display-tweak
+          name: LCExternalDisplay.dylib
+          files: LCExternalDisplay.dylib
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
